@@ -346,7 +346,8 @@ namespace PisonetClient
             if (Has("--station"))
             {
                 var stationConfig = LoadConfig();
-                if (stationConfig == null || StopFlag.StoppedThisBoot()) { Environment.ExitCode = Watchdog.StopExitCode; return; }
+                if (StopFlag.StoppedThisBoot()) { Environment.ExitCode = Watchdog.StopExitCode; return; }
+                if (stationConfig == null) { Environment.ExitCode = 1; return; } // The watchdog tries again
                 MenuPolicy.ApplyToCurrentUser(true);
                 Application.Run(new LockForm(stationConfig, false));
                 if (Environment.ExitCode == Watchdog.StopExitCode) ShowOwnerMenu(); // Closed with the owner PIN
@@ -356,7 +357,11 @@ namespace PisonetClient
             // Task Scheduler and the lock screen use this. After an owner-PIN exit it stays off until a restart.
             if (Has("--start"))
             {
-                if (LoadConfig() != null && !StopFlag.StoppedThisBoot()) Watchdog.Run();
+                if (StopFlag.StoppedThisBoot()) { LogStart("not opened: the owner exited with the PIN"); return; }
+                // Right after sign-in the settings may not be readable yet
+                for (int i = 0; i < 60 && LoadConfig() == null; i++) Thread.Sleep(1000);
+                if (LoadConfig() == null) { LogStart("not opened: settings missing or not readable"); return; }
+                Watchdog.Run();
                 return;
             }
 
@@ -395,6 +400,18 @@ namespace PisonetClient
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
 
+        // Shows why the lock did or did not open: %LOCALAPPDATA%\PisonetClient-start.txt
+        public static void LogStart(string message)
+        {
+            try
+            {
+                string file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PisonetClient-start.txt");
+                if (File.Exists(file) && new FileInfo(file).Length > 20_000) File.Delete(file);
+                File.AppendAllText(file, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}\r\n");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+
         private static void ShowOwnerMenu()
         {
             using var menu = new OwnerMenu();
@@ -428,6 +445,7 @@ namespace PisonetClient
             if (ok)
             {
                 ok = StartupTask.Install(Installer.InstalledExe);
+                ok &= StartupEntry.Set(Registry.LocalMachine, Installer.InstalledExe);
                 ok &= MenuPolicy.ApplyToAllAccounts(true);
                 ok &= FastStartup.Disable(Registry.LocalMachine);
             }
@@ -444,6 +462,7 @@ namespace PisonetClient
         {
             StopFlag.MarkStopped();
             bool ok = StartupTask.Remove();
+            ok &= StartupEntry.Set(Registry.LocalMachine, null);
             ok &= MenuPolicy.ApplyToAllAccounts(false);
             Installer.StopRunningCopies();
             MessageBox.Show(
@@ -458,6 +477,7 @@ namespace PisonetClient
                     "Uninstall Pisonet", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
             StopFlag.MarkStopped();
             bool ok = StartupTask.Remove();
+            ok &= StartupEntry.Set(Registry.LocalMachine, null);
             ok &= MenuPolicy.ApplyToAllAccounts(false);
             Installer.StopRunningCopies();
             ok &= FastStartup.Restore(Registry.LocalMachine);
@@ -731,9 +751,22 @@ namespace PisonetClient
         private static long BootStamp() =>
             (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - Environment.TickCount64) / 5000;
 
+        // Windows counts up on every start. Needed as well, because on a PC with a weak battery the clock
+        // starts at the same time on every boot and a restart would look like the same session.
+        private static string BootNumber()
+        {
+            try
+            {
+                using var key = Registry.LocalMachine.OpenSubKey(
+                    @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters");
+                return key?.GetValue("BootId")?.ToString() ?? "";
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { return ""; }
+        }
+
         public static void MarkStopped()
         {
-            try { File.WriteAllText(Path, BootStamp().ToString()); }
+            try { File.WriteAllText(Path, $"{BootStamp()}|{BootNumber()}"); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
 
@@ -747,8 +780,10 @@ namespace PisonetClient
         {
             try
             {
-                if (File.Exists(Path) && long.TryParse(File.ReadAllText(Path).Trim(), out long saved))
-                    return Math.Abs(saved - BootStamp()) <= 1;
+                if (!File.Exists(Path)) return false;
+                string[] parts = File.ReadAllText(Path).Trim().Split('|');
+                return parts.Length == 2 && long.TryParse(parts[0], out long saved)
+                    && Math.Abs(saved - BootStamp()) <= 1 && parts[1] == BootNumber();
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             return false;
@@ -779,7 +814,8 @@ namespace PisonetClient
             catch (UnauthorizedAccessException) { return; } // Held by one started as administrator
             using (mutex)
             {
-                if (!isFirst) return;
+                if (!isFirst) return; // The other startup entry was faster
+                Program.LogStart("started");
                 while (true)
                 {
                     if (StopFlag.StoppedThisBoot()) return;
@@ -787,10 +823,14 @@ namespace PisonetClient
                     // A station may already be running (e.g. this watchdog was respawned by it)
                     if (IsHeld(StationMutex)) { Thread.Sleep(1000); continue; }
 
-                    using var station = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "--station") { UseShellExecute = false });
-                    if (station == null) return;
-                    station.WaitForExit();
-                    if (station.ExitCode == StopExitCode) return;
+                    try
+                    {
+                        using var station = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "--station") { UseShellExecute = false });
+                        station!.WaitForExit();
+                        if (station.ExitCode == StopExitCode) return;
+                        Program.LogStart($"lock screen closed with code {station.ExitCode}, opening it again");
+                    }
+                    catch (System.ComponentModel.Win32Exception ex) { Program.LogStart("lock screen could not open: " + ex.Message); }
                     Thread.Sleep(1000);
                 }
             }
@@ -1011,6 +1051,25 @@ namespace PisonetClient
                 UseShellExecute = false,
                 WorkingDirectory = Environment.SystemDirectory
             })?.Dispose();
+        }
+    }
+
+    // Second way to open at sign-in, in case Windows skips the scheduled task. Whichever comes later closes itself.
+    internal static class StartupEntry
+    {
+        private const string RunKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+
+        // A null path removes the entry
+        public static bool Set(RegistryKey root, string? exePath)
+        {
+            try
+            {
+                using var run = root.CreateSubKey(RunKey);
+                if (exePath != null) run.SetValue("Pisonet", $"\"{exePath}\" --start");
+                else run.DeleteValue("Pisonet", throwOnMissingValue: false);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { return false; }
         }
     }
 
