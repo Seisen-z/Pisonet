@@ -332,6 +332,8 @@ namespace PisonetClient
                 a.Equals("--preview", StringComparison.OrdinalIgnoreCase));
 
             ApplicationConfiguration.Initialize();
+            // Without this an error opens a Windows box with a Quit button on top of the lock screen
+            Application.ThreadException += (s, e) => LogError(e.Exception);
 
             bool Has(string flag) => args.Any(a => a.Equals(flag, StringComparison.OrdinalIgnoreCase));
 
@@ -380,6 +382,17 @@ namespace PisonetClient
             else if (action == "--turn-on") TurnOn();
             else if (action == "--turn-off") TurnOff();
             else Uninstall();
+        }
+
+        // Keeps only the latest error: %LOCALAPPDATA%\PisonetClient-error.txt
+        private static void LogError(Exception error)
+        {
+            try
+            {
+                File.WriteAllText(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "PisonetClient-error.txt"), $"{DateTime.Now}\r\n{error}");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         }
 
         private static void ShowOwnerMenu()
@@ -520,6 +533,24 @@ namespace PisonetClient
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr GetModuleHandle(string? name);
 
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindowAsync(IntPtr window, int command);
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetShellWindow();
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr window, out WindowRect rect);
+        [DllImport("user32.dll")]
+        private static extern int GetSystemMetrics(int index);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr window, StringBuilder name, int size);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WindowRect { public int Left, Top, Right, Bottom; }
+
         private const byte UnusedKey = 0xE8; // Not on any keyboard and ignored by apps
 
         private readonly Form owner;
@@ -529,6 +560,9 @@ namespace PisonetClient
         private readonly IntPtr hook;
         private readonly System.Windows.Forms.Timer timer = new() { Interval = 250 };
         private readonly Dictionary<string, Form> covers = new();
+        private IntPtr minimizedApp;
+        private long lastMinimizeAt = -MinimizeRetryMs;
+        private const int MinimizeRetryMs = 2000;
         private readonly int sessionId = Process.GetCurrentProcess().SessionId;
 
         public LockGuard(Form owner, Func<bool> isLocked, Func<bool> isPinOpen)
@@ -564,6 +598,49 @@ namespace PisonetClient
             return CallNextHookEx(hook, code, wParam, lParam);
         }
 
+        // Asks Windows for the size every time: a game can change the resolution while the lock is hidden or shown,
+        // and a maximized window without a border keeps its old size then
+        public static void FillMainScreen(Form form)
+        {
+            var screen = new Rectangle(0, 0, GetSystemMetrics(0), GetSystemMetrics(1));
+            if (screen.Width <= 0 || screen.Height <= 0) return;
+            if (form.WindowState != FormWindowState.Normal) form.WindowState = FormWindowState.Normal;
+            if (form.Bounds != screen) form.Bounds = screen;
+        }
+
+        // A full-screen game controls the display. Pulling focus from it again and again makes the screen go black
+        // and can crash it, so it is minimized instead. Returns true when it was asked to minimize just now.
+        public bool MinimizeFullScreenApp()
+        {
+            if (Environment.TickCount64 - lastMinimizeAt < MinimizeRetryMs) return false;
+            IntPtr app = GetForegroundWindow();
+            if (!IsFullScreenApp(app)) return false;
+            lastMinimizeAt = Environment.TickCount64;
+            if (!ShowWindowAsync(app, 6)) return false; // Refused, for example by a game running as administrator
+            minimizedApp = app;
+            return true;
+        }
+
+        // Brings the game back when time is added
+        public void RestoreMinimizedApp()
+        {
+            if (minimizedApp != IntPtr.Zero && IsIconic(minimizedApp)) ShowWindowAsync(minimizedApp, 9);
+            minimizedApp = IntPtr.Zero;
+            lastMinimizeAt = -MinimizeRetryMs;
+        }
+
+        private static bool IsFullScreenApp(IntPtr window)
+        {
+            if (window == IntPtr.Zero || !GetWindowRect(window, out var r)) return false;
+            GetWindowThreadProcessId(window, out int pid);
+            GetWindowThreadProcessId(GetShellWindow(), out int shellPid);
+            if (pid == Environment.ProcessId || pid == shellPid) return false; // The desktop and taskbar are not apps
+            var name = new StringBuilder(64);
+            GetClassName(window, name, name.Capacity);
+            if (name.ToString() == "Windows.UI.Core.CoreWindow") return false; // Start menu and search
+            return r.Left <= 0 && r.Top <= 0 && r.Right >= GetSystemMetrics(0) && r.Bottom >= GetSystemMetrics(1);
+        }
+
         private void Enforce()
         {
             if (!isLocked())
@@ -574,13 +651,15 @@ namespace PisonetClient
             }
 
             CloseTaskManager();
+            FillMainScreen(owner);
             CoverOtherMonitors();
 
             GetWindowThreadProcessId(GetForegroundWindow(), out int foregroundPid);
             if (foregroundPid != Environment.ProcessId && owner.Visible)
             {
-                owner.TopMost = false; // Setting it again moves the window above other topmost ones
-                owner.TopMost = true;
+                // Above other topmost windows, without moving, resizing or activating
+                SetWindowPos(owner.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+                if (MinimizeFullScreenApp()) return; // Give it a moment to let go of the display
                 // Windows only lets the app behind the latest input come to the front, so send a harmless key first
                 keybd_event(UnusedKey, 0, 0, UIntPtr.Zero);
                 keybd_event(UnusedKey, 0, 2, UIntPtr.Zero);
@@ -603,7 +682,7 @@ namespace PisonetClient
 
         private void CoverOtherMonitors()
         {
-            var others = Screen.AllScreens.Where(s => !s.Bounds.IntersectsWith(Rectangle.Inflate(owner.Bounds, -20, -20)))
+            var others = Screen.AllScreens.Where(s => !s.Primary) // The lock itself is always on the main one
                 .ToDictionary(s => s.DeviceName, s => s.Bounds);
             foreach (string gone in covers.Keys.Except(others.Keys).ToList())
             {
@@ -1391,8 +1470,6 @@ namespace PisonetClient
 
         private bool allowClose = false;
         private bool isActive = false;
-        private const int TimeUpWaitSeconds = 20 * 60; // Unused this long after time runs out: the PC shuts down
-        private bool isGrace = false;
         private bool isPending = false;
         private bool isPolling = false;
         private int secondsLeft = 0;
@@ -1470,7 +1547,8 @@ namespace PisonetClient
             else
             {
                 FormBorderStyle = FormBorderStyle.None;
-                WindowState = FormWindowState.Maximized;
+                StartPosition = FormStartPosition.Manual;
+                LockGuard.FillMainScreen(this);
                 TopMost = true;
                 ShowInTaskbar = false;
             }
@@ -1603,7 +1681,7 @@ namespace PisonetClient
                 using var bg = new SolidBrush(Theme.Surface);
                 e.Graphics.FillPath(bg, path);
 
-                Color border = isGrace ? Theme.Terracotta : (isPending ? Theme.Ochre : Theme.Border);
+                Color border = isPending ? Theme.Ochre : Theme.Border;
                 using var pen = new Pen(border, 1.2f);
                 e.Graphics.DrawPath(pen, path);
             };
@@ -1886,7 +1964,7 @@ namespace PisonetClient
             statusBadge.ForeColor = Theme.Ochre;
             statusLabel.Text = $"Requested {minutes} min ({priceStr}) — pay the owner to unlock.";
             statusLabel.ForeColor = Theme.Bone;
-            countdownSeconds = isGrace ? TimeUpWaitSeconds : 300; // Asking for more time restarts the wait
+            countdownSeconds = 300;
             centerCard.Invalidate();
         }
 
@@ -1948,18 +2026,15 @@ namespace PisonetClient
                 {
                     if (isActive)
                     {
-                        LockScreenNow(enterGrace: false);
+                        LockScreenNow();
                     }
                     else if (isPending && wasPending)
                     {
                         isPending = false;
-                        if (!isGrace)
-                        {
-                            countdownSeconds = 0;
-                            countdownLabel.Text = "";
-                        }
-                        statusBadge.Text = isGrace ? "●  TIME UP" : "●  LOCKED";
-                        statusBadge.ForeColor = isGrace ? Theme.Terracotta : Theme.Stone;
+                        countdownSeconds = 0;
+                        countdownLabel.Text = "";
+                        statusBadge.Text = "●  LOCKED";
+                        statusBadge.ForeColor = Theme.Stone;
                         statusLabel.Text = "Request declined. Choose your time again.";
                         statusLabel.ForeColor = Theme.Ash;
                         centerCard.Invalidate();
@@ -1969,7 +2044,7 @@ namespace PisonetClient
 
                 if (addedMinutes > 0)
                 {
-                    bool extended = isActive || isGrace;
+                    bool extended = isActive;
                     secondsLeft += (int)addedMinutes * 60;
                     UnlockScreen();
                     if (extended)
@@ -1986,54 +2061,39 @@ namespace PisonetClient
         private void UnlockScreen()
         {
             isActive = true;
-            isGrace = false;
             isPending = false;
             countdownSeconds = 0;
             countdownLabel.Text = "";
             Hide();
+            guard?.RestoreMinimizedApp();
             overlayForm.Show();
             UpdateOverlayText();
         }
 
-        private void LockScreenNow(bool enterGrace)
+        private void LockScreenNow()
         {
             isActive = false;
             pinUnlockUnreported = false;
-            isGrace = enterGrace;
             isPending = false;
             secondsLeft = 0;
             timeWarning?.Dispose();
             overlayForm.Hide();
+            guard?.MinimizeFullScreenApp();
+            if (!previewMode) LockGuard.FillMainScreen(this);
             Show();
             if (!previewMode)
             {
-                WindowState = FormWindowState.Maximized;
                 TopMost = true;
                 Activate();
                 BringToFront();
             }
-            trayIcon.Text = enterGrace
-                ? $"Pisonet — {config.PcName} (Grace)"
-                : $"Pisonet — {config.PcName} (Locked)";
-
-            if (enterGrace)
-            {
-                countdownSeconds = TimeUpWaitSeconds;
-                statusBadge.Text = "●  TIME UP";
-                statusBadge.ForeColor = Theme.Terracotta;
-                statusLabel.Text = "Time's up — choose more time below. If unused, this PC turns off in:";
-                statusLabel.ForeColor = Theme.Bone;
-                if (!previewMode) _ = ReportAsync("GRACE");
-            }
-            else
-            {
-                countdownSeconds = 0;
-                countdownLabel.Text = "";
-                statusBadge.Text = "●  LOCKED";
-                statusBadge.ForeColor = Theme.Stone;
-                statusLabel.Text = "Choose your time below, then pay at the counter.";
-                statusLabel.ForeColor = Theme.Ash;
-            }
+            trayIcon.Text = $"Pisonet — {config.PcName} (Locked)";
+            countdownSeconds = 0;
+            countdownLabel.Text = "";
+            statusBadge.Text = "●  LOCKED";
+            statusBadge.ForeColor = Theme.Stone;
+            statusLabel.Text = "Choose your time below, then pay at the counter.";
+            statusLabel.ForeColor = Theme.Ash;
             centerCard.Invalidate();
         }
 
@@ -2043,17 +2103,20 @@ namespace PisonetClient
             {
                 secondsLeft--;
                 UpdateOverlayText();
-                if (secondsLeft <= 0) LockScreenNow(enterGrace: true);
+                if (secondsLeft <= 0)
+                {
+                    LockScreenNow(); // Back to the time selection
+                    if (!previewMode) _ = ReportAsync("GRACE"); // The dashboard shows that the time is up
+                }
                 else if (secondsLeft == 300) ShowTimeWarning(lastMinute: false);
                 else if (secondsLeft == 60) ShowTimeWarning(lastMinute: true);
                 else if (secondsLeft > 60 && timeWarning is { LastMinute: true }) timeWarning.Dispose(); // Time was added
             }
             else
             {
-                if (!previewMode && (!Visible || WindowState != FormWindowState.Maximized))
+                if (!previewMode && !Visible)
                 {
                     Show();
-                    WindowState = FormWindowState.Maximized;
                     TopMost = true;
                 }
 
@@ -2065,23 +2128,16 @@ namespace PisonetClient
 
                     if (countdownSeconds <= 0)
                     {
-                        if (isGrace && !previewMode)
+                        isPending = false;
+                        statusBadge.Text = "●  LOCKED";
+                        statusBadge.ForeColor = Theme.Stone;
+                        statusLabel.Text = "Payment expired. Choose your time again.";
+                        statusLabel.ForeColor = Theme.Ash;
+                        countdownLabel.Text = "";
+                        centerCard.Invalidate();
+                        if (!previewMode)
                         {
-                            TriggerShutdown();
-                        }
-                        else
-                        {
-                            isPending = false;
-                            statusBadge.Text = "●  LOCKED";
-                            statusBadge.ForeColor = Theme.Stone;
-                            statusLabel.Text = "Payment expired. Choose your time again.";
-                            statusLabel.ForeColor = Theme.Ash;
-                            countdownLabel.Text = "";
-                            centerCard.Invalidate();
-                            if (!previewMode)
-                            {
-                                _ = ReportAsync("LOCKED");
-                            }
+                            _ = ReportAsync("LOCKED");
                         }
                     }
                 }
@@ -2252,14 +2308,9 @@ namespace PisonetClient
             return dialog.ShowDialog(owner) == DialogResult.OK ? textBox.Text.Trim() : null;
         }
 
+        // Only when the owner presses Shutdown in the dashboard
         private void TriggerShutdown()
         {
-            if (previewMode)
-            {
-                LockScreenNow(enterGrace: false);
-                return;
-            }
-
             Process.Start(new ProcessStartInfo("shutdown", "/s /f /t 0")
             {
                 CreateNoWindow = true,
