@@ -600,9 +600,11 @@ namespace PisonetClient
 
         // Asks Windows for the size every time: a game can change the resolution while the lock is hidden or shown,
         // and a maximized window without a border keeps its old size then
+        public static Rectangle MainScreen() => new(0, 0, GetSystemMetrics(0), GetSystemMetrics(1));
+
         public static void FillMainScreen(Form form)
         {
-            var screen = new Rectangle(0, 0, GetSystemMetrics(0), GetSystemMetrics(1));
+            var screen = MainScreen();
             if (screen.Width <= 0 || screen.Height <= 0) return;
             if (form.WindowState != FormWindowState.Normal) form.WindowState = FormWindowState.Normal;
             if (form.Bounds != screen) form.Bounds = screen;
@@ -1297,6 +1299,51 @@ namespace PisonetClient
         }
     }
 
+    // The small timer in the corner. It never takes the keyboard from a game.
+    internal sealed class TimerPill : Form
+    {
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int w, int h, uint flags);
+
+        private readonly System.Windows.Forms.Timer topTimer = new() { Interval = 200 };
+
+        public TimerPill()
+        {
+            DoubleBuffered = true;
+            topTimer.Tick += (s, e) => KeepOnTop();
+            topTimer.Start();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) topTimer.Dispose();
+            base.Dispose(disposing);
+        }
+
+        // Repeated all the time, because a game can put itself on top or make the screen smaller
+        private void KeepOnTop()
+        {
+            if (!Visible) return;
+            var screen = LockGuard.MainScreen();
+            // It may be dragged to another monitor, but never left where no monitor is
+            bool onAnyScreen = screen.Contains(Bounds) || Screen.AllScreens.Any(s => !s.Primary && s.Bounds.IntersectsWith(Bounds));
+            Point place = onAnyScreen ? Location : new Point(screen.Right - Width - 14, 14);
+            SetWindowPos(Handle, new IntPtr(-1), place.X, place.Y, 0, 0, 0x0001 | 0x0010 | 0x0040); // Keep size, no focus, show
+        }
+
+        protected override bool ShowWithoutActivation => true;
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var p = base.CreateParams;
+                p.ExStyle |= 0x08000000 | 0x00000008 | 0x00000080; // No focus, topmost, hidden from Alt+Tab
+                return p;
+            }
+        }
+    }
+
     // Thin flashing line along the top edge of the screen with a small text under it. It never takes the
     // keyboard, and clicks go through it, so it does not get in the way of a game.
     internal sealed class TimeWarning : Form
@@ -1344,7 +1391,7 @@ namespace PisonetClient
         // Moved to the front on every flash, because a game can put itself on top. Flag 0x10 = do not take focus.
         private void UpdateLine()
         {
-            var screen = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1280, 720);
+            var screen = LockGuard.MainScreen();
             Message = getText();
             int width = TextRenderer.MeasureText(Message, textFont).Width + 16;
             SetWindowPos(Handle, new IntPtr(-1), screen.X, screen.Y, screen.Width, LineHeight + TextHeight, 0x10);
@@ -1497,7 +1544,7 @@ namespace PisonetClient
         private Bitmap? lockBgRendered;
 
         // Compact smooth HUD pill (no +m button)
-        private Form overlayForm = null!;
+        private TimerPill overlayForm = null!;
         private TimeWarning? timeWarning;
         private NotifyIcon trayIcon = null!;
 
@@ -1821,10 +1868,9 @@ namespace PisonetClient
         {
             var workingArea = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1280, 720);
 
-            overlayForm = new Form
+            overlayForm = new TimerPill
             {
                 FormBorderStyle = FormBorderStyle.None,
-                TopMost = true,
                 ShowInTaskbar = false,
                 Size = new Size(122, 34),
                 BackColor = Theme.Surface,
@@ -1832,10 +1878,6 @@ namespace PisonetClient
                 StartPosition = FormStartPosition.Manual,
                 Location = new Point(workingArea.Right - 136, 14)
             };
-
-            typeof(Form).GetProperty("DoubleBuffered",
-                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
-                ?.SetValue(overlayForm, true, null);
 
             overlayForm.Load += (s, e) => Theme.ApplyWin11RoundedCorners(overlayForm, smallRadius: true);
             Theme.EnableDrag(overlayForm, overlayForm);
