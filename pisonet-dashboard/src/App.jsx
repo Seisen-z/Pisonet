@@ -123,6 +123,73 @@ function TimeLeft({ seconds, syncedAt }) {
   );
 }
 
+// The customer pays at the counter and the owner adds time from here
+function ExtendTime({ pc, pricing, disabled, onExtend }) {
+  const [open, setOpen] = useState(false);
+  const [minutes, setMinutes] = useState("");
+  const mins = Math.round(Number(minutes));
+  const valid = mins >= 1 && mins <= 480;
+
+  if (!open) {
+    return (
+      <button
+        disabled={disabled}
+        className="btn btn-bone extend-open"
+        onClick={() => {
+          setMinutes(String(pricing.presetMinutes[0] || pricing.minMinutes));
+          setOpen(true);
+        }}
+      >
+        Extend time
+      </button>
+    );
+  }
+
+  return (
+    <div className="extend-box">
+      <div className="preset-label">How many minutes to add?</div>
+      <div className="extend-options">
+        {pricing.presetMinutes.map((m) => (
+          <button
+            key={m}
+            className={`extend-option ${m === mins ? "selected" : ""}`}
+            onClick={() => setMinutes(String(m))}
+          >
+            {formatDuration(m)}
+          </button>
+        ))}
+        <label className="preset-chip extend-custom">
+          <input
+            type="number"
+            min="1"
+            max="480"
+            aria-label={`Minutes to add to ${pc.pc_name}`}
+            value={minutes}
+            onChange={(e) => setMinutes(e.target.value)}
+          />
+          <span>min</span>
+        </label>
+      </div>
+      <div className="btn-row">
+        <button
+          disabled={disabled || !valid}
+          className="btn btn-bone"
+          onClick={async () => {
+            if (await onExtend(pc, mins)) setOpen(false);
+          }}
+        >
+          {valid
+            ? `Add ${formatDuration(mins)} (${formatShortMoney(calculatePrice(mins, pricing), pricing.currencySymbol)})`
+            : "Enter 1 to 480"}
+        </button>
+        <button className="btn btn-graphite" onClick={() => setOpen(false)}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [demoMode] = useState(!isConfigured);
   const [token, setToken] = useState(() => localStorage.getItem(TOKEN_STORAGE_KEY) || "");
@@ -290,6 +357,43 @@ export default function App() {
         );
       }
       await fetchAllData();
+    } finally {
+      setTimeout(() => {
+        setBusyPcs((prev) => ({ ...prev, [pc.pc_name]: false }));
+      }, 600);
+    }
+  }
+
+  // Returns true when the time was added
+  async function extendTime(pc, minutes) {
+    if (busyPcs[pc.pc_name]) return false;
+    setBusyPcs((prev) => ({ ...prev, [pc.pc_name]: true }));
+
+    try {
+      if (demoMode) {
+        setPcs((prev) => prev.map((row) => (row.pc_name === pc.pc_name ? { ...row, status: "ACTIVE" } : row)));
+        showToast(`${pc.pc_name}: +${minutes} min added`);
+        return true;
+      }
+
+      if (!supabase) return false;
+      const { data, error } = await supabase.rpc("owner_extend_time", {
+        p_pc_name: pc.pc_name,
+        p_minutes: minutes,
+        p_sale_date: getLocalDateKey(),
+      });
+      if (error) {
+        showError(error);
+        return false;
+      }
+      if (data.ok) triggerHaptic(ImpactStyle.Medium);
+      showToast(
+        data.ok
+          ? `${pc.pc_name}: +${data.minutes} min (${formatMoney(data.amount, pricing.currencySymbol)}) added`
+          : data.error
+      );
+      await fetchAllData();
+      return data.ok;
     } finally {
       setTimeout(() => {
         setBusyPcs((prev) => ({ ...prev, [pc.pc_name]: false }));
@@ -758,11 +862,15 @@ export default function App() {
                         : pc.status === "ACTIVE"
                         ? "Session active."
                         : pc.status === "GRACE"
-                          ? "Grace period — waiting for customer to request time."
+                          ? "Time is up. Extend it here or wait for a request."
                           : pc.paired === false
                             ? "Not paired yet. Use Add PC to connect it."
                             : "Waiting for customer request on this PC."}
                     </div>
+                  )}
+
+                  {!isOffline && !hasRequest && (pc.status === "ACTIVE" || pc.status === "GRACE") && (
+                    <ExtendTime pc={pc} pricing={pricing} disabled={isBusy} onExtend={extendTime} />
                   )}
 
                   <div className="btn-row">

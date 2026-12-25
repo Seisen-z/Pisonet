@@ -330,6 +330,44 @@ begin
 end;
 $$;
 
+-- Adds paid time to a PC and records the sale. Only called by the owner functions below.
+create or replace function public._grant_time(p_pc_name text, p_action text, p_minutes integer, p_sale_date date)
+returns numeric language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_set public.shop_settings%rowtype;
+  v_amount numeric(10, 2);
+  v_date date := coalesce(p_sale_date, current_date);
+begin
+  if abs(v_date - current_date) > 1 then
+    raise exception 'Invalid sale date.' using errcode = '22023';
+  end if;
+
+  select * into v_set from public.shop_settings where id = 1;
+  v_amount := round(p_minutes::numeric / v_set.minutes_per_peso, 2);
+
+  update public.pcs
+  set status = 'ACTIVE', granted_total = granted_total + p_minutes,
+      resume_seconds = resume_seconds + p_minutes * 60, updated_at = now()
+  where pc_name = p_pc_name;
+
+  insert into public.audit_logs (pc_name, action, minutes, amount, currency)
+  values (p_pc_name, p_action, p_minutes, v_amount, v_set.currency_code);
+
+  insert into public.daily_sales as d (sale_date, currency, total_minutes, total_amount, sessions_count)
+  values (v_date, v_set.currency_code, p_minutes, v_amount, 1)
+  on conflict (shop_id, sale_date) do update set
+    currency = excluded.currency,
+    total_minutes = d.total_minutes + excluded.total_minutes,
+    total_amount = d.total_amount + excluded.total_amount,
+    sessions_count = d.sessions_count + 1,
+    updated_at = now();
+
+  delete from public.audit_logs where created_at < now() - interval '7 days';
+  return v_amount;
+end;
+$$;
+
 -- p_expected_minutes is what the owner saw on screen. If the customer changed the request in the
 -- meantime, nothing is approved, so nobody can pay for 20 minutes and receive 480.
 create or replace function public.owner_accept_request(p_pc_name text, p_expected_minutes integer, p_sale_date date)
@@ -337,15 +375,9 @@ returns jsonb language plpgsql security definer set search_path = ''
 as $$
 declare
   v_pc public.pcs%rowtype;
-  v_set public.shop_settings%rowtype;
   v_amount numeric(10, 2);
-  v_date date := coalesce(p_sale_date, current_date);
 begin
   perform public._require_owner('write', 60, 60);
-
-  if abs(v_date - current_date) > 1 then
-    raise exception 'Invalid sale date.' using errcode = '22023';
-  end if;
 
   select * into v_pc from public.pcs where pc_name = p_pc_name and shop_id = '1' for update;
   if not found or v_pc.requested_minutes <= 0 then
@@ -356,31 +388,36 @@ begin
       format('The request changed to %s mins. Check the new amount before accepting.', v_pc.requested_minutes));
   end if;
 
-  select * into v_set from public.shop_settings where id = 1;
-  v_amount := round(v_pc.requested_minutes::numeric / v_set.minutes_per_peso, 2);
-
-  update public.pcs
-  set status = 'ACTIVE', granted_total = granted_total + v_pc.requested_minutes,
-      resume_seconds = resume_seconds + v_pc.requested_minutes * 60,
-      requested_minutes = 0, updated_at = now()
-  where pc_name = p_pc_name;
-
-  insert into public.audit_logs (pc_name, action, minutes, amount, currency)
-  values (p_pc_name, case when v_pc.status = 'ACTIVE' then 'PC_ADD' else 'ACCEPT' end,
-          v_pc.requested_minutes, v_amount, v_set.currency_code);
-
-  insert into public.daily_sales as d (sale_date, currency, total_minutes, total_amount, sessions_count)
-  values (v_date, v_set.currency_code, v_pc.requested_minutes, v_amount, 1)
-  on conflict (shop_id, sale_date) do update set
-    currency = excluded.currency,
-    total_minutes = d.total_minutes + excluded.total_minutes,
-    total_amount = d.total_amount + excluded.total_amount,
-    sessions_count = d.sessions_count + 1,
-    updated_at = now();
-
-  delete from public.audit_logs where created_at < now() - interval '7 days';
-
+  update public.pcs set requested_minutes = 0 where pc_name = p_pc_name;
+  v_amount := public._grant_time(p_pc_name, case when v_pc.status = 'ACTIVE' then 'PC_ADD' else 'ACCEPT' end,
+                                 v_pc.requested_minutes, p_sale_date);
   return jsonb_build_object('ok', true, 'minutes', v_pc.requested_minutes, 'amount', v_amount);
+end;
+$$;
+
+-- The customer pays at the counter and the owner adds time without a request from the PC.
+create or replace function public.owner_extend_time(p_pc_name text, p_minutes integer, p_sale_date date)
+returns jsonb language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_pc public.pcs%rowtype;
+  v_amount numeric(10, 2);
+begin
+  perform public._require_owner('write', 60, 60);
+  if p_minutes is null or p_minutes not between 1 and 480 then
+    return jsonb_build_object('ok', false, 'error', 'Enter 1 to 480 minutes.');
+  end if;
+
+  select * into v_pc from public.pcs where pc_name = p_pc_name and shop_id = '1' for update;
+  if not found or v_pc.status not in ('ACTIVE', 'GRACE') then
+    return jsonb_build_object('ok', false, 'error', 'This PC is not in use, so there is no time to extend.');
+  end if;
+  if v_pc.last_seen_at is null or v_pc.last_seen_at < now() - interval '15 seconds' then
+    return jsonb_build_object('ok', false, 'error', 'This PC is offline. Try again when it is back.');
+  end if;
+
+  v_amount := public._grant_time(p_pc_name, 'EXTEND', p_minutes, p_sale_date);
+  return jsonb_build_object('ok', true, 'minutes', p_minutes, 'amount', v_amount);
 end;
 $$;
 
@@ -542,6 +579,11 @@ begin
   if p_status is null or p_status not in ('LOCKED', 'GRACE', 'ACTIVE') then
     raise exception 'Invalid status.' using errcode = '22023';
   end if;
+  -- Time was added in the last moment and the PC has not heard yet: it unlocks on its next poll
+  if p_status = 'GRACE' and exists (
+    select 1 from public.pcs where pc_name = v_name and status = 'ACTIVE' and granted_total > resume_granted) then
+    return;
+  end if;
   update public.pcs
   set status = p_status,
       resume_seconds = case when p_status = 'ACTIVE' then resume_seconds else 0 end,
@@ -591,7 +633,7 @@ begin
     select p.oid::regprocedure from pg_proc p
     where p.pronamespace = 'public'::regnamespace
       and p.proname in ('_header', '_sha256', '_client_ip', '_rate_limit', '_enforce_limit',
-                        '_require_owner', '_require_pc', '_owner_key_changed')
+                        '_require_owner', '_require_pc', '_owner_key_changed', '_grant_time')
   loop
     execute format('revoke all on function %s from public, anon, authenticated', f);
   end loop;
@@ -599,7 +641,7 @@ begin
   for f in
     select p.oid::regprocedure from pg_proc p
     where p.pronamespace = 'public'::regnamespace
-      and p.proname in ('login_owner', 'logout_owner', 'owner_dashboard', 'owner_accept_request',
+      and p.proname in ('login_owner', 'logout_owner', 'owner_dashboard', 'owner_accept_request', 'owner_extend_time',
                         'owner_pc_action', 'owner_clear_audit_logs', 'update_shop_settings',
                         'owner_create_pairing_code', 'enroll_pc', 'pc_poll', 'pc_report', 'request_pc_time')
   loop

@@ -1220,47 +1220,78 @@ namespace PisonetClient
         }
     }
 
-    // Thin flashing line along the top edge of the screen. It never takes the keyboard, and clicks go
-    // through it, so it does not get in the way of a game.
+    // Thin flashing line along the top edge of the screen with a small text under it. It never takes the
+    // keyboard, and clicks go through it, so it does not get in the way of a game.
     internal sealed class TimeWarning : Form
     {
         private const int LineHeight = 5;
+        private const int TextHeight = 22;
         private readonly System.Windows.Forms.Timer flashTimer = new() { Interval = 500 };
+        private readonly Font textFont = new("Segoe UI", 9f, FontStyle.Bold);
+        private readonly Color color;
+        private readonly Func<string> getText;
         private int flashesLeft;
+        private int textWidth;
         public bool LastMinute { get; }
+        public string Message { get; private set; } = "";
 
         [DllImport("user32.dll")]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int w, int h, uint flags);
 
-        public TimeWarning(bool lastMinute)
+        public TimeWarning(Color lineColor, int seconds, Func<string> text, bool lastMinute = false)
         {
+            color = lineColor;
+            getText = text;
             LastMinute = lastMinute;
-            flashesLeft = lastMinute ? 124 : 20; // The whole last minute, or 10 seconds
+            flashesLeft = seconds * 2;
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
-            BackColor = lastMinute ? Color.Red : Color.Orange;
+            DoubleBuffered = true;
+            BackColor = Theme.Graphite;
             StartPosition = FormStartPosition.Manual;
+            Opacity = 0.99;
             flashTimer.Tick += (s, e) =>
             {
                 if (--flashesLeft <= 0) { Dispose(); return; }
-                Opacity = flashesLeft % 2 == 0 ? 0.99 : 0.1;
-                PlaceOnTop();
+                UpdateLine();
             };
-            Opacity = 0.99;
         }
 
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            PlaceOnTop();
+            UpdateLine();
             flashTimer.Start();
         }
 
-        // Repeated on every flash, because a game can put itself on top. Flag 0x10 = do not take focus.
-        private void PlaceOnTop()
+        // Moved to the front on every flash, because a game can put itself on top. Flag 0x10 = do not take focus.
+        private void UpdateLine()
         {
             var screen = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1280, 720);
-            SetWindowPos(Handle, new IntPtr(-1), screen.X, screen.Y, screen.Width, LineHeight, 0x10);
+            Message = getText();
+            int width = TextRenderer.MeasureText(Message, textFont).Width + 16;
+            SetWindowPos(Handle, new IntPtr(-1), screen.X, screen.Y, screen.Width, LineHeight + TextHeight, 0x10);
+            if (width != textWidth)
+            {
+                // Only the line and the text exist; the rest of the window is cut away
+                textWidth = width;
+                var shape = new Region(new Rectangle(0, 0, screen.Width, LineHeight));
+                shape.Union(TextArea(screen.Width));
+                Region?.Dispose();
+                Region = shape;
+            }
+            Invalidate();
+        }
+
+        private Rectangle TextArea(int screenWidth) => new((screenWidth - textWidth) / 2, LineHeight, textWidth, TextHeight);
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            // Only the line flashes, so the text stays readable
+            using var line = new SolidBrush(flashesLeft % 2 == 0 ? color : Theme.Graphite);
+            e.Graphics.FillRectangle(line, 0, 0, Width, LineHeight);
+            TextRenderer.DrawText(e.Graphics, Message, textFont, TextArea(Width), color,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
 
         protected override bool ShowWithoutActivation => true;
@@ -1277,7 +1308,7 @@ namespace PisonetClient
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) flashTimer.Dispose();
+            if (disposing) { flashTimer.Dispose(); textFont.Dispose(); }
             base.Dispose(disposing);
         }
     }
@@ -2078,8 +2109,11 @@ namespace PisonetClient
 
                 if (addedMinutes > 0)
                 {
+                    bool extended = isActive || isGrace;
                     secondsLeft += (int)addedMinutes * 60;
                     UnlockScreen();
+                    if (extended)
+                        ShowNotice(new TimeWarning(Color.LimeGreen, 10, () => $"+{FormatDuration((int)addedMinutes)} added.  Time left {TimeLeftText()}"));
                 }
             }
             catch { }
@@ -2194,12 +2228,22 @@ namespace PisonetClient
             }
         }
 
-        private void ShowTimeWarning(bool lastMinute)
+        private void ShowTimeWarning(bool lastMinute) => ShowNotice(lastMinute
+            ? new TimeWarning(Color.Red, 62, () => $"Time left {TimeLeftText()}", lastMinute: true)
+            : new TimeWarning(Color.Orange, 10, () => $"Time left {TimeLeftText()}"));
+
+        private void ShowNotice(TimeWarning notice)
         {
             timeWarning?.Dispose();
-            timeWarning = new TimeWarning(lastMinute);
+            timeWarning = notice;
             timeWarning.Show();
             System.Media.SystemSounds.Exclamation.Play(); // Also heard inside a full-screen game
+        }
+
+        private string TimeLeftText()
+        {
+            var t = TimeSpan.FromSeconds(Math.Max(0, secondsLeft));
+            return t.TotalHours >= 1 ? $"{(int)t.TotalHours}:{t.Minutes:D2}:{t.Seconds:D2}" : $"{t.Minutes}:{t.Seconds:D2}";
         }
 
         private void UpdateOverlayText()
