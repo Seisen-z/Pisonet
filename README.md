@@ -22,7 +22,7 @@ Pisonet/
 ## Quick Setup
 
 1. **Supabase**: Run `supabase/schema.sql` in the SQL Editor (new project or upgrade). Then open **Table Editor > shop_settings** and type the owner password in `owner_key`. Edit that cell any time to change it; every device is signed out.
-2. **Owner Dashboard**: Put the Supabase URL and `anon` key in `pisonet-dashboard/.env.local` (and in Vercel's environment variables), then `npm install` and `npm run dev`.
+2. **Owner Dashboard**: Put the Supabase URL and `anon` key in `pisonet-dashboard/.env.local` for local use and `.env.production` for Vercel (Root Directory `pisonet-dashboard`, no environment variables needed), then `npm install` and `npm run dev`.
 3. **PC Client**: Set `SUPABASE_URL` and `SUPABASE_ANON_KEY` in `PisonetClient/Program.cs`, then build:
    ```powershell
    cd PisonetClient
