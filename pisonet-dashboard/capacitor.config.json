@@ -1,0 +1,19 @@
+{
+  "appId": "com.pisonet.owner",
+  "appName": "Pisonet Owner",
+  "webDir": "dist",
+  "backgroundColor": "#141413",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "backgroundColor": "#141413"
+  },
+  "plugins": {
+    "StatusBar": {
+      "style": "DARK",
+      "backgroundColor": "#141413",
+      "overlaysWebView": false
+    }
+  }
+}

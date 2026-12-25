@@ -1,0 +1,30 @@
+# .NET build artifacts
+PisonetClient/bin/
+PisonetClient/obj/
+
+# Node / Vite / Capacitor Android
+pisonet-dashboard/node_modules/
+pisonet-dashboard/dist/
+pisonet-dashboard/.env.local
+pisonet-dashboard/.env.*.local
+pisonet-dashboard/android/.gradle/
+pisonet-dashboard/android/build/
+pisonet-dashboard/android/app/build/
+pisonet-dashboard/android/local.properties
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vs/
+
+# Secrets
+*.keystore
+*.jks
+keystore.properties
+.env
+.env.local
+*.apk
+supabase/backups/
+
+# Upload this to a GitHub release instead of committing it
+PisonetSetup.exe
