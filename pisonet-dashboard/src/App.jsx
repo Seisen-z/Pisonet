@@ -190,6 +190,60 @@ function ExtendTime({ pc, pricing, disabled, onExtend }) {
   );
 }
 
+const PC_CONFIRMATIONS = {
+  LOCK: {
+    title: (name) => `Force lock ${name}?`,
+    text: "The PC locks right away and any time left is lost.",
+    button: "Force Lock",
+    updates: { status: "LOCKED", requested_minutes: 0 },
+  },
+  SHUTDOWN: {
+    title: (name) => `Shut down ${name}?`,
+    text: "The PC turns off right away. Any time left and unsaved work are lost.",
+    button: "Shutdown",
+    updates: { status: "SHUTDOWN", requested_minutes: 0 },
+  },
+  REMOVE: {
+    title: (name) => `Remove ${name}?`,
+    text: "It must be paired again before it can be used.",
+    button: "Remove",
+  },
+};
+
+function ConfirmDialog({ pcName, action, onConfirm, onClose }) {
+  const ref = useRef(null);
+  const { title, text, button } = PC_CONFIRMATIONS[action];
+  useEffect(() => {
+    if (!ref.current.open) ref.current.showModal();
+  }, []);
+  return (
+    <dialog
+      ref={ref}
+      className="confirm-dialog"
+      aria-labelledby="confirm-title"
+      aria-describedby="confirm-text"
+      onClose={onClose}
+    >
+      <h2 id="confirm-title">{title(pcName)}</h2>
+      <p id="confirm-text">{text}</p>
+      <div className="btn-row">
+        <button autoFocus className="btn btn-graphite" onClick={onClose}>
+          Cancel
+        </button>
+        <button
+          className="btn btn-danger"
+          onClick={() => {
+            onClose();
+            onConfirm();
+          }}
+        >
+          {button}
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 export default function App() {
   const [demoMode] = useState(!isConfigured);
   const [token, setToken] = useState(() => localStorage.getItem(TOKEN_STORAGE_KEY) || "");
@@ -221,6 +275,7 @@ export default function App() {
   const [loginLockSeconds, setLoginLockSeconds] = useState(0);
   const [busyPcs, setBusyPcs] = useState({});
   const [pairingCode, setPairingCode] = useState("");
+  const [confirming, setConfirming] = useState(null); // { pcName, action }
   const [syncedAt, setSyncedAt] = useState(Date.now);
 
   function showToast(msg) {
@@ -875,31 +930,21 @@ export default function App() {
                     <button
                       disabled={isBusy}
                       className="btn btn-graphite"
-                      onClick={() =>
-                        runPcAction(pc.pc_name, "LOCK", { status: "LOCKED", requested_minutes: 0 })
-                      }
+                      onClick={() => setConfirming({ pcName: pc.pc_name, action: "LOCK" })}
                     >
                       Force Lock
                     </button>
                     <button
                       disabled={isBusy}
                       className="btn btn-danger-outline"
-                      onClick={() => {
-                        if (confirm(`Shutdown ${pc.pc_name}?`)) {
-                          runPcAction(pc.pc_name, "SHUTDOWN", { status: "SHUTDOWN", requested_minutes: 0 });
-                        }
-                      }}
+                      onClick={() => setConfirming({ pcName: pc.pc_name, action: "SHUTDOWN" })}
                     >
                       Shutdown
                     </button>
                     <button
                       disabled={isBusy}
                       className="btn btn-danger-outline"
-                      onClick={() => {
-                        if (confirm(`Remove ${pc.pc_name}? It must be paired again before it can be used.`)) {
-                          runPcAction(pc.pc_name, "REMOVE");
-                        }
-                      }}
+                      onClick={() => setConfirming({ pcName: pc.pc_name, action: "REMOVE" })}
                     >
                       Remove
                     </button>
@@ -1202,6 +1247,16 @@ export default function App() {
             </div>
           </div>
         </section>
+      )}
+
+      {confirming && (
+        <ConfirmDialog
+          {...confirming}
+          onClose={() => setConfirming(null)}
+          onConfirm={() =>
+            runPcAction(confirming.pcName, confirming.action, PC_CONFIRMATIONS[confirming.action].updates)
+          }
+        />
       )}
     </div>
   );

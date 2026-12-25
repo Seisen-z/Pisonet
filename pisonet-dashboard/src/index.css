@@ -453,6 +453,36 @@ body,
   border-color: rgba(200, 109, 98, 0.6);
 }
 
+.btn-danger {
+  background: var(--terracotta);
+  color: var(--ink);
+}
+
+.confirm-dialog {
+  width: min(360px, calc(100vw - 32px));
+  padding: 20px 22px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+}
+
+.confirm-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.65);
+}
+
+.confirm-dialog h2 {
+  margin: 0 0 8px;
+  font-size: 1.05rem;
+}
+
+.confirm-dialog p {
+  margin: 0 0 18px;
+  font-size: 0.88rem;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
 .sim-row {
   display: flex;
   gap: 6px;
