@@ -417,6 +417,7 @@ namespace PisonetClient
             {
                 ok = StartupTask.Install(Installer.InstalledExe);
                 ok &= MenuPolicy.ApplyToAllAccounts(true);
+                ok &= FastStartup.Disable(Registry.LocalMachine);
             }
             StopFlag.Clear();
             if (!ok)
@@ -447,6 +448,7 @@ namespace PisonetClient
             bool ok = StartupTask.Remove();
             ok &= MenuPolicy.ApplyToAllAccounts(false);
             Installer.StopRunningCopies();
+            ok &= FastStartup.Restore(Registry.LocalMachine);
             ok &= Installer.DeleteSettings();
             StopFlag.Clear();
             MessageBox.Show(
@@ -808,6 +810,44 @@ namespace PisonetClient
         private static bool Try(Action action)
         {
             try { action(); return true; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { return false; }
+        }
+    }
+
+    // With Windows Fast Startup, "Shut down" only sleeps the system, so an owner-PIN exit would survive it.
+    // Turning it off makes Shut down count as a restart. Uninstalling puts the old setting back.
+    internal static class FastStartup
+    {
+        private const string PowerKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Power";
+        private const string SavedKey = @"SOFTWARE\Pisonet";
+        private const string ValueName = "HiberbootEnabled";
+
+        public static bool Disable(RegistryKey root)
+        {
+            try
+            {
+                using var power = root.CreateSubKey(PowerKey);
+                if (power.GetValue(ValueName) is 0) return true;
+                using (var saved = root.CreateSubKey(SavedKey)) saved.SetValue(ValueName, 1, RegistryValueKind.DWord);
+                power.SetValue(ValueName, 0, RegistryValueKind.DWord);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { return false; }
+        }
+
+        // Does nothing when Fast Startup was already off before Pisonet
+        public static bool Restore(RegistryKey root)
+        {
+            try
+            {
+                using (var saved = root.OpenSubKey(SavedKey))
+                {
+                    if (saved?.GetValue(ValueName) == null) return true;
+                }
+                using (var power = root.CreateSubKey(PowerKey)) power.SetValue(ValueName, 1, RegistryValueKind.DWord);
+                root.DeleteSubKeyTree(SavedKey, throwOnMissingSubKey: false);
+                return true;
+            }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { return false; }
         }
     }

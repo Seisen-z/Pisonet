@@ -30,7 +30,7 @@ Pisonet/
    ```
    Only `PisonetClient.exe` from the publish folder is needed. Rename it to `PisonetSetup.exe` and upload it to a GitHub release. .NET is built in.
 4. **Install on each PC**: In the dashboard press **Add PC**. On the PC, open `PisonetSetup.exe`, allow administrator access and enter a PC name, a PIN (8+ characters) and the pairing code. It copies itself to `C:\Program Files\Pisonet`, starts at every Windows login and locks the PC. It also disables Task Manager, Settings and Control Panel and hides Lock, Sign out, Switch user and Change a password on every account.
-5. **Owner menu**: On the lock screen press **Owner PIN** and enter the PIN. You can turn Pisonet off for maintenance, turn it on, pair again or uninstall. **Close** leaves it off until the PC restarts. When it is off, open `C:\Program Files\Pisonet\PisonetClient.exe` to get the menu again. To update, exit with the PIN, open the new `PisonetSetup.exe` and choose **Update and lock this PC**. If you forget the PIN, run the EXE with `--setup` as administrator and pair again.
+5. **Owner menu**: On the lock screen press **Owner PIN** and enter the PIN. You can turn Pisonet off for maintenance, turn it on, pair again or uninstall. **Close** leaves it off until the PC is restarted or shut down (setup turns off Windows Fast Startup so both count). When it is off, open `C:\Program Files\Pisonet\PisonetClient.exe` to get the menu again. To update, exit with the PIN, open the new `PisonetSetup.exe` and choose **Update and lock this PC**. If you forget the PIN, run the EXE with `--setup` as administrator and pair again.
 6. **Android**: With JDK 21, run `npm run android:sync`, then `gradlew assembleRelease` in `pisonet-dashboard/android`.
 
 ## Security Notes
