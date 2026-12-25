@@ -36,6 +36,7 @@ namespace PisonetClient
     {
         public string status { get; set; } = "LOCKED";
         public long granted_total { get; set; }
+        public int resume_seconds { get; set; }
         public string currency_symbol { get; set; } = "₱";
         public int minutes_per_peso { get; set; } = 4;
         public int min_minutes { get; set; } = 20;
@@ -1219,6 +1220,68 @@ namespace PisonetClient
         }
     }
 
+    // Thin flashing line along the top edge of the screen. It never takes the keyboard, and clicks go
+    // through it, so it does not get in the way of a game.
+    internal sealed class TimeWarning : Form
+    {
+        private const int LineHeight = 5;
+        private readonly System.Windows.Forms.Timer flashTimer = new() { Interval = 500 };
+        private int flashesLeft;
+        public bool LastMinute { get; }
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int w, int h, uint flags);
+
+        public TimeWarning(bool lastMinute)
+        {
+            LastMinute = lastMinute;
+            flashesLeft = lastMinute ? 124 : 20; // The whole last minute, or 10 seconds
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            BackColor = lastMinute ? Color.Red : Color.Orange;
+            StartPosition = FormStartPosition.Manual;
+            flashTimer.Tick += (s, e) =>
+            {
+                if (--flashesLeft <= 0) { Dispose(); return; }
+                Opacity = flashesLeft % 2 == 0 ? 0.99 : 0.1;
+                PlaceOnTop();
+            };
+            Opacity = 0.99;
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            PlaceOnTop();
+            flashTimer.Start();
+        }
+
+        // Repeated on every flash, because a game can put itself on top. Flag 0x10 = do not take focus.
+        private void PlaceOnTop()
+        {
+            var screen = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1280, 720);
+            SetWindowPos(Handle, new IntPtr(-1), screen.X, screen.Y, screen.Width, LineHeight, 0x10);
+        }
+
+        protected override bool ShowWithoutActivation => true;
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var p = base.CreateParams;
+                p.ExStyle |= 0x08000000 | 0x00000008 | 0x00000080 | 0x00080000 | 0x00000020; // No focus, topmost, hidden from Alt+Tab, click-through
+                return p;
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) flashTimer.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
     // Shown after the owner PIN: turn Pisonet on or off, pair again or uninstall
     public class OwnerMenu : Form
     {
@@ -1299,6 +1362,7 @@ namespace PisonetClient
 
         private bool allowClose = false;
         private bool isActive = false;
+        private const int TimeUpWaitSeconds = 20 * 60; // Unused this long after time runs out: the PC shuts down
         private bool isGrace = false;
         private bool isPending = false;
         private bool isPolling = false;
@@ -1336,6 +1400,7 @@ namespace PisonetClient
 
         // Compact smooth HUD pill (no +m button)
         private Form overlayForm = null!;
+        private TimeWarning? timeWarning;
         private NotifyIcon trayIcon = null!;
 
         private readonly LockGuard? guard;
@@ -1832,18 +1897,10 @@ namespace PisonetClient
 
         private void BuildTrayIcon()
         {
-            int step = Math.Max(1, config.ManualStepMinutes);
             var menu = new ContextMenuStrip();
-            var addItem = new ToolStripMenuItem($"Request +{step} min ({Theme.FormatPrice(step, config)})");
-            addItem.Click += async (s, e) =>
-            {
-                if (isActive) await RequestActiveAddTimeAsync(Math.Max(1, config.ManualStepMinutes));
-            };
             var pinItem = new ToolStripMenuItem("Owner PIN Access");
             pinItem.Click += OwnerBtn_Click;
 
-            menu.Items.Add(addItem);
-            menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(pinItem);
 
             trayIcon = new NotifyIcon
@@ -1853,14 +1910,6 @@ namespace PisonetClient
                 ContextMenuStrip = menu,
                 Visible = true
             };
-        }
-
-        private async Task RequestActiveAddTimeAsync(int addMinutes)
-        {
-            if ((DateTimeOffset.UtcNow - lastRequestAt).TotalSeconds < 5) return;
-            lastRequestAt = DateTimeOffset.UtcNow;
-
-            await Api.CallAsync("request_pc_time", new { p_minutes = addMinutes });
         }
 
         private void SyncShopSettings(PcState s)
@@ -1946,7 +1995,7 @@ namespace PisonetClient
             statusBadge.ForeColor = Theme.Ochre;
             statusLabel.Text = $"Requested {minutes} min ({priceStr}) — pay the owner to unlock.";
             statusLabel.ForeColor = Theme.Bone;
-            if (!isGrace) countdownSeconds = 300;
+            countdownSeconds = isGrace ? TimeUpWaitSeconds : 300; // Asking for more time restarts the wait
             centerCard.Invalidate();
         }
 
@@ -1957,7 +2006,10 @@ namespace PisonetClient
 
             try
             {
-                var (code, body) = await Api.CallAsync("pc_poll", new { p_seconds_left = isActive ? Math.Max(0, secondsLeft) : 0 });
+                // Null means "just started": the server answers with paid time to give back after a crash or restart
+                int? secondsToReport = isActive ? Math.Max(0, secondsLeft) : (grantedSeen < 0 ? null : 0);
+                bool wasPending = isPending; // A reply asked for before the request cannot mean it was declined
+                var (code, body) = await Api.CallAsync("pc_poll", new { p_seconds_left = secondsToReport });
                 if (code is 401 or 403)
                 {
                     statusLabel.Text = "This PC is not paired. Owner: enter your PIN and choose Pair again.";
@@ -1973,6 +2025,13 @@ namespace PisonetClient
                 // First contact after start: old approvals and commands belong to the previous session
                 if (grantedSeen < 0)
                 {
+                    if (!isActive && secondsToReport == null && pc.resume_seconds > 0)
+                    {
+                        grantedSeen = pc.granted_total;
+                        secondsLeft = pc.resume_seconds;
+                        UnlockScreen();
+                        return;
+                    }
                     if (isActive || await ReportAsync("LOCKED")) grantedSeen = pc.granted_total;
                     return;
                 }
@@ -2000,13 +2059,16 @@ namespace PisonetClient
                     {
                         LockScreenNow(enterGrace: false);
                     }
-                    else if (isPending && !isGrace)
+                    else if (isPending && wasPending)
                     {
                         isPending = false;
-                        countdownSeconds = 0;
-                        countdownLabel.Text = "";
-                        statusBadge.Text = "●  LOCKED";
-                        statusBadge.ForeColor = Theme.Stone;
+                        if (!isGrace)
+                        {
+                            countdownSeconds = 0;
+                            countdownLabel.Text = "";
+                        }
+                        statusBadge.Text = isGrace ? "●  TIME UP" : "●  LOCKED";
+                        statusBadge.ForeColor = isGrace ? Theme.Terracotta : Theme.Stone;
                         statusLabel.Text = "Request declined. Choose your time again.";
                         statusLabel.ForeColor = Theme.Ash;
                         centerCard.Invalidate();
@@ -2046,6 +2108,7 @@ namespace PisonetClient
             isGrace = enterGrace;
             isPending = false;
             secondsLeft = 0;
+            timeWarning?.Dispose();
             overlayForm.Hide();
             Show();
             if (!previewMode)
@@ -2061,10 +2124,10 @@ namespace PisonetClient
 
             if (enterGrace)
             {
-                countdownSeconds = 300;
+                countdownSeconds = TimeUpWaitSeconds;
                 statusBadge.Text = "●  TIME UP";
                 statusBadge.ForeColor = Theme.Terracotta;
-                statusLabel.Text = "Time's up — request more time before shutdown.";
+                statusLabel.Text = "Time's up — choose more time below. If unused, this PC turns off in:";
                 statusLabel.ForeColor = Theme.Bone;
                 if (!previewMode) _ = ReportAsync("GRACE");
             }
@@ -2087,6 +2150,9 @@ namespace PisonetClient
                 secondsLeft--;
                 UpdateOverlayText();
                 if (secondsLeft <= 0) LockScreenNow(enterGrace: true);
+                else if (secondsLeft == 300) ShowTimeWarning(lastMinute: false);
+                else if (secondsLeft == 60) ShowTimeWarning(lastMinute: true);
+                else if (secondsLeft > 60 && timeWarning is { LastMinute: true }) timeWarning.Dispose(); // Time was added
             }
             else
             {
@@ -2126,6 +2192,14 @@ namespace PisonetClient
                     }
                 }
             }
+        }
+
+        private void ShowTimeWarning(bool lastMinute)
+        {
+            timeWarning?.Dispose();
+            timeWarning = new TimeWarning(lastMinute);
+            timeWarning.Show();
+            System.Media.SystemSounds.Exclamation.Play(); // Also heard inside a full-screen game
         }
 
         private void UpdateOverlayText()

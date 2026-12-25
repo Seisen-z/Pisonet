@@ -116,6 +116,10 @@ alter table public.pcs add column if not exists granted_total bigint not null de
 -- Sent by the PC on every poll, so the dashboard can show time left and spot PCs that are off
 alter table public.pcs add column if not exists seconds_left integer;
 alter table public.pcs add column if not exists last_seen_at timestamptz;
+-- Paid time to give back if the PC restarts. Only an owner approval can raise it.
+-- resume_granted is the granted_total the PC had already been told about.
+alter table public.pcs add column if not exists resume_seconds integer not null default 0;
+alter table public.pcs add column if not exists resume_granted bigint not null default 0;
 create unique index if not exists idx_pcs_token_hash on public.pcs (token_hash);
 
 drop index if exists public.idx_pcs_secret_key;
@@ -357,6 +361,7 @@ begin
 
   update public.pcs
   set status = 'ACTIVE', granted_total = granted_total + v_pc.requested_minutes,
+      resume_seconds = resume_seconds + v_pc.requested_minutes * 60,
       requested_minutes = 0, updated_at = now()
   where pc_name = p_pc_name;
 
@@ -393,6 +398,7 @@ begin
           when p_action = 'SHUTDOWN' then 'SHUTDOWN'
           when p_action = 'DECLINE' and status = 'ACTIVE' then 'ACTIVE'
           else 'LOCKED' end,
+        resume_seconds = case when p_action = 'DECLINE' and status = 'ACTIVE' then resume_seconds else 0 end,
         requested_minutes = 0,
         updated_at = now()
     where pc_name = p_pc_name and shop_id = '1';
@@ -485,12 +491,14 @@ begin
   insert into public.pcs (pc_name, token_hash) values (v_name, public._sha256(v_token))
   on conflict (pc_name) do update set
     shop_id = '1', token_hash = excluded.token_hash, status = 'LOCKED',
-    requested_minutes = 0, updated_at = now();
+    resume_seconds = 0, requested_minutes = 0, updated_at = now();
   return jsonb_build_object('ok', true, 'token', v_token);
 end;
 $$;
 
--- p_seconds_left is for display only. It never adds time.
+-- p_seconds_left never adds time: it is shown in the dashboard and can only lower resume_seconds.
+-- The PC sends null on its first poll after starting. If it was in use less than 10 minutes ago
+-- (a crash or restart), the reply says how much paid time to give back.
 drop function if exists public.pc_poll();
 create or replace function public.pc_poll(p_seconds_left integer default null)
 returns jsonb language plpgsql security definer set search_path = ''
@@ -498,12 +506,24 @@ as $$
 declare
   v_name text := public._require_pc('poll', 60, 60);
 begin
-  update public.pcs
-  set last_seen_at = now(), seconds_left = least(greatest(p_seconds_left, 0), 604800)
-  where pc_name = v_name;
+  if p_seconds_left is null then
+    update public.pcs
+    set resume_seconds = case when status = 'ACTIVE' and last_seen_at > now() - interval '10 minutes'
+                              then resume_seconds else 0 end,
+        resume_granted = granted_total, last_seen_at = now()
+    where pc_name = v_name;
+  else
+    -- Time approved since the last poll is not in p_seconds_left yet, so it is added here
+    update public.pcs
+    set seconds_left = least(greatest(p_seconds_left, 0), 604800),
+        resume_seconds = least(resume_seconds::bigint,
+          least(greatest(p_seconds_left, 0), 604800) + (granted_total - resume_granted) * 60)::integer,
+        resume_granted = granted_total, last_seen_at = now()
+    where pc_name = v_name;
+  end if;
   return (
     select jsonb_build_object(
-      'status', p.status, 'granted_total', p.granted_total,
+      'status', p.status, 'granted_total', p.granted_total, 'resume_seconds', p.resume_seconds,
       'currency_symbol', s.currency_symbol, 'minutes_per_peso', s.minutes_per_peso,
       'min_minutes', s.min_minutes, 'step_minutes', s.step_minutes,
       'preset_minutes', s.preset_minutes)
@@ -524,6 +544,7 @@ begin
   end if;
   update public.pcs
   set status = p_status,
+      resume_seconds = case when p_status = 'ACTIVE' then resume_seconds else 0 end,
       requested_minutes = case when p_status = 'GRACE' then requested_minutes else 0 end,
       updated_at = now()
   where pc_name = v_name;
