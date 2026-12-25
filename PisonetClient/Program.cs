@@ -27,7 +27,6 @@ namespace PisonetClient
         public string OwnerPinHash { get; set; } = "";
         public int MinutesPerPeso { get; set; } = 4;      // ₱1 = 4 minutes
         public int MinimumMinutes { get; set; } = 20;     // Minimum 20 minutes (₱5)
-        public int ManualStepMinutes { get; set; } = 4;   // Manual add +4 minutes (₱1)
         public string CurrencySymbol { get; set; } = "₱";
         public int[] Presets { get; set; } = { 20, 40, 60, 80 };
     }
@@ -40,7 +39,6 @@ namespace PisonetClient
         public string currency_symbol { get; set; } = "₱";
         public int minutes_per_peso { get; set; } = 4;
         public int min_minutes { get; set; } = 20;
-        public int step_minutes { get; set; } = 4;
         public int[] preset_minutes { get; set; } = { 20, 40, 60, 80 };
     }
 
@@ -1399,7 +1397,6 @@ namespace PisonetClient
         private bool isPolling = false;
         private int secondsLeft = 0;
         private int countdownSeconds = 0;
-        private int manualMinutes;
         private long grantedSeen = -1;          // -1 until the first successful poll
         private bool pinUnlockUnreported = false;
 
@@ -1415,14 +1412,7 @@ namespace PisonetClient
         private Label rateLabel = null!;
         private Label statusLabel = null!;
         private Label countdownLabel = null!;
-        private Label manualTitleLabel = null!;
-        private Button manualMinusBtn = null!;
-        private Button manualPlusBtn = null!;
-        private Label manualDisplayLabel = null!;
-        private Panel manualRequestBtn = null!;
-        private string manualRequestText = "";
         private readonly List<TimeTileButton> presetTiles = new();
-        private Panel manualBox = null!;
         private Label ownerBtn = null!;
 
         // Single combined crossover gaming background collage + smooth bottom blur fade
@@ -1445,7 +1435,6 @@ namespace PisonetClient
             config = cfg;
             previewMode = isPreview;
             allowClose = isPreview;
-            manualMinutes = Math.Max(4, config.MinimumMinutes);
 
             if (!previewMode)
             {
@@ -1599,8 +1588,7 @@ namespace PisonetClient
 
         private void BuildUI()
         {
-            int step = Math.Max(1, config.ManualStepMinutes);
-            int min = Math.Max(step, config.MinimumMinutes);
+            int min = config.MinimumMinutes;
 
             centerCard = new Panel
             {
@@ -1653,7 +1641,7 @@ namespace PisonetClient
 
             statusLabel = new Label
             {
-                Text = "Select a preset or build your time below, then pay at the counter.",
+                Text = "Choose your time below, then pay at the counter.",
                 Font = new Font("Segoe UI", 9.5f),
                 ForeColor = Theme.Ash,
                 TextAlign = ContentAlignment.MiddleCenter,
@@ -1670,114 +1658,6 @@ namespace PisonetClient
                 Location = new Point(20, 154),
                 Size = new Size(492, 32)
             };
-
-            // Manual +step Time Builder (positioned by RebuildPresetArea)
-            manualBox = new Panel
-            {
-                Size = new Size(452, 134),
-                BackColor = Color.Transparent
-            };
-            manualBox.Paint += (s, e) =>
-            {
-                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                var rect = new Rectangle(0, 0, manualBox.Width - 1, manualBox.Height - 1);
-                using var path = Theme.CreateRoundedRect(rect, 12);
-                using var bg = new SolidBrush(Theme.Graphite);
-                e.Graphics.FillPath(bg, path);
-                using var pen = new Pen(Theme.Border, 1f);
-                e.Graphics.DrawPath(pen, path);
-            };
-
-            manualTitleLabel = new Label
-            {
-                Text = $"CUSTOM TIME  (+{step} min = {Theme.FormatPrice(step, config)} per tap)",
-                Font = new Font("Segoe UI", 8f, FontStyle.Bold),
-                ForeColor = Theme.Ash,
-                BackColor = Theme.Graphite,
-                Location = new Point(14, 12),
-                Size = new Size(424, 18)
-            };
-
-            manualMinusBtn = new Button
-            {
-                Text = $"−{step}m",
-                Size = new Size(76, 38),
-                Location = new Point(14, 36),
-                BackColor = Theme.SurfaceAlt,
-                ForeColor = Theme.Bone,
-                FlatStyle = FlatStyle.Flat,
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-                Cursor = Cursors.Hand
-            };
-            manualMinusBtn.FlatAppearance.BorderColor = Theme.Border;
-            manualMinusBtn.Click += (s, e) =>
-            {
-                int curStep = Math.Max(1, config.ManualStepMinutes);
-                int curMin = Math.Max(curStep, config.MinimumMinutes);
-                manualMinutes = Math.Max(curMin, manualMinutes - curStep);
-                UpdateManualBuilderDisplay();
-            };
-
-            manualDisplayLabel = new Label
-            {
-                Text = "",
-                Font = new Font("Consolas", 13.5f, FontStyle.Bold),
-                ForeColor = Theme.Bone,
-                BackColor = Theme.Graphite,
-                TextAlign = ContentAlignment.MiddleCenter,
-                Location = new Point(96, 36),
-                Size = new Size(256, 38)
-            };
-
-            manualPlusBtn = new Button
-            {
-                Text = $"+{step}m",
-                Size = new Size(80, 38),
-                Location = new Point(358, 36),
-                BackColor = Theme.SurfaceAlt,
-                ForeColor = Theme.Bone,
-                FlatStyle = FlatStyle.Flat,
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-                Cursor = Cursors.Hand
-            };
-            manualPlusBtn.FlatAppearance.BorderColor = Theme.BorderStrong;
-            manualPlusBtn.Click += (s, e) =>
-            {
-                int curStep = Math.Max(1, config.ManualStepMinutes);
-                manualMinutes = Math.Min(480, manualMinutes + curStep);
-                UpdateManualBuilderDisplay();
-            };
-
-            bool reqHovered = false;
-            manualRequestBtn = new Panel
-            {
-                Size = new Size(424, 40),
-                Location = new Point(14, 82),
-                BackColor = Color.Transparent,
-                Cursor = Cursors.Hand
-            };
-            manualRequestBtn.MouseEnter += (s, e) => { reqHovered = true; manualRequestBtn.Invalidate(); };
-            manualRequestBtn.MouseLeave += (s, e) => { reqHovered = false; manualRequestBtn.Invalidate(); };
-            manualRequestBtn.Click += async (s, e) => await RequestTimeAsync(manualMinutes);
-            manualRequestBtn.Paint += (s, e) =>
-            {
-                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                e.Graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-                var rect = new Rectangle(0, 0, manualRequestBtn.Width - 1, manualRequestBtn.Height - 1);
-                using var path = Theme.CreateRoundedRect(rect, 9);
-                using var bg = new SolidBrush(reqHovered ? Theme.BoneHover : Theme.Bone);
-                e.Graphics.FillPath(bg, path);
-                using var f = new Font("Segoe UI", 10f, FontStyle.Bold);
-                using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-                using var ink = new SolidBrush(Theme.Graphite);
-                e.Graphics.DrawString(manualRequestText, f, ink, rect, sf);
-            };
-
-            manualBox.Controls.AddRange(new Control[]
-            {
-                manualTitleLabel, manualMinusBtn, manualDisplayLabel, manualPlusBtn, manualRequestBtn
-            });
-            UpdateManualBuilderDisplay();
 
             ownerBtn = new Label
             {
@@ -1796,14 +1676,14 @@ namespace PisonetClient
 
             centerCard.Controls.AddRange(new Control[]
             {
-                statusBadge, titleLabel, rateLabel, statusLabel, countdownLabel, manualBox, ownerBtn
+                statusBadge, titleLabel, rateLabel, statusLabel, countdownLabel, ownerBtn
             });
 
             Controls.Add(centerCard);
             RebuildPresetArea();
         }
 
-        // Builds one tile per configured preset in a 2-column grid, then positions the manual box,
+        // Builds one tile per configured preset in a 2-column grid, then positions
         // the Owner PIN link and the card height to fit however many presets there are.
         private void RebuildPresetArea()
         {
@@ -1829,9 +1709,7 @@ namespace PisonetClient
             }
 
             int rows = (mins.Length + 1) / 2;
-            int manualY = top + rows * rowH + 6;
-            manualBox.Location = new Point(40, manualY);
-            ownerBtn.Location = new Point((centerCard.Width - ownerBtn.Width) / 2, manualY + manualBox.Height + 10);
+            ownerBtn.Location = new Point((centerCard.Width - ownerBtn.Width) / 2, top + rows * rowH + 6);
             centerCard.Height = ownerBtn.Bottom + 18;
             centerCard.Invalidate(); // Redraw the whole border, not just the newly added part
             CenterCard();
@@ -1843,14 +1721,6 @@ namespace PisonetClient
             if (h > 0 && m > 0) return $"{h}h {m}m";
             if (h > 0) return $"{h} hour" + (h > 1 ? "s" : "");
             return $"{m} min";
-        }
-
-        private void UpdateManualBuilderDisplay()
-        {
-            string priceStr = Theme.FormatPrice(manualMinutes, config);
-            manualDisplayLabel.Text = $"{manualMinutes} min  ·  {priceStr}";
-            manualRequestText = $"Request {manualMinutes} min ({priceStr})";
-            manualRequestBtn.Invalidate();
         }
 
         private void CenterCard()
@@ -1948,7 +1818,6 @@ namespace PisonetClient
             string sym = string.IsNullOrWhiteSpace(s.currency_symbol) ? "₱" : s.currency_symbol;
             int mpp = Math.Max(1, s.minutes_per_peso);
             int min = Math.Max(1, s.min_minutes);
-            int step = Math.Max(1, s.step_minutes);
 
             int[] presets = (s.preset_minutes ?? Array.Empty<int>())
                 .Where(m => m is >= 1 and <= 480).Distinct().OrderBy(m => m).ToArray();
@@ -1957,7 +1826,6 @@ namespace PisonetClient
             if (config.CurrencySymbol == sym &&
                 config.MinutesPerPeso == mpp &&
                 config.MinimumMinutes == min &&
-                config.ManualStepMinutes == step &&
                 config.Presets.SequenceEqual(presets))
             {
                 return;
@@ -1966,25 +1834,17 @@ namespace PisonetClient
             config.CurrencySymbol = sym;
             config.MinutesPerPeso = mpp;
             config.MinimumMinutes = min;
-            config.ManualStepMinutes = step;
             config.Presets = presets;
-            if (manualMinutes < min) manualMinutes = min;
 
             ApplyPricingToUI();
         }
 
         private void ApplyPricingToUI()
         {
-            int step = Math.Max(1, config.ManualStepMinutes);
-            int min = Math.Max(step, config.MinimumMinutes);
+            int min = config.MinimumMinutes;
 
             rateLabel.Text = $"{config.CurrencySymbol}1 = {config.MinutesPerPeso} min   ·   Minimum {min} min ({Theme.FormatPrice(min, config)})";
-            manualTitleLabel.Text = $"CUSTOM TIME  (+{step} min = {Theme.FormatPrice(step, config)} per tap)";
-            manualMinusBtn.Text = $"−{step}m";
-            manualPlusBtn.Text = $"+{step}m";
-
             RebuildPresetArea();
-            UpdateManualBuilderDisplay();
         }
 
         private static async Task<bool> ReportAsync(string status)
@@ -2171,7 +2031,7 @@ namespace PisonetClient
                 countdownLabel.Text = "";
                 statusBadge.Text = "●  LOCKED";
                 statusBadge.ForeColor = Theme.Stone;
-                statusLabel.Text = "Select a preset or build your time below, then pay at the counter.";
+                statusLabel.Text = "Choose your time below, then pay at the counter.";
                 statusLabel.ForeColor = Theme.Ash;
             }
             centerCard.Invalidate();

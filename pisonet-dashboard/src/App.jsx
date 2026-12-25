@@ -664,7 +664,6 @@ export default function App() {
     );
   }
 
-  const stepMins = Number(pricing.stepMinutes) || 4;
   const minMins = Number(pricing.minMinutes) || 20;
 
   return (
@@ -676,8 +675,7 @@ export default function App() {
             <h1>Pisonet Control</h1>
             <div className="brand-sub">
               {pricing.currencySymbol}1 = {pricing.minutesPerPeso} mins · Min {minMins} mins (
-              {formatShortMoney(calculatePrice(minMins, pricing), pricing.currencySymbol)}) · Step +
-              {stepMins} mins
+              {formatShortMoney(calculatePrice(minMins, pricing), pricing.currencySymbol)})
             </div>
           </div>
         </div>
@@ -1115,22 +1113,6 @@ export default function App() {
                   />
                 </label>
 
-                <label className="field">
-                  <span>Manual Add Step (mins)</span>
-                  <input
-                    id="step-minutes"
-                    name="stepMinutes"
-                    type="number"
-                    step="1"
-                    min="1"
-                    max="60"
-                    value={pricing.stepMinutes}
-                    onChange={(e) =>
-                      setPricing({ ...pricing, stepMinutes: Number(e.target.value) || 4 })
-                    }
-                    className="input mono"
-                  />
-                </label>
               </div>
 
               <div className="preset-editor">
